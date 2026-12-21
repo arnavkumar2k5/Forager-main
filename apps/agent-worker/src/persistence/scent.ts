@@ -1,4 +1,5 @@
 import type { ScentMetric } from "@repo/types";
+import type { RegisterScoutParams } from "@repo/agent-core";
 import { ScentRepository, getServiceClient } from "@repo/database";
 import { env } from "@repo/config-env";
 import { server } from "../server";
@@ -143,5 +144,70 @@ export async function updateScoutScheduleSafe(
     await repo.updateScoutSchedule(scoutId, params);
   } catch (err) {
     server.log.warn({ err, scoutId }, "Scent repository updateScoutSchedule failed; failing open");
+  }
+}
+
+export async function hydrateSchedulerFromDatabaseSafe(scheduler: {
+  syncScouts: (scoutsList: RegisterScoutParams[]) => void;
+  getScoutState: (scoutId: string) => { computedIntervalMinutes: number } | undefined;
+}): Promise<{ hydratedCount: number; warning?: string }> {
+  const repoOverride = getScentRepoOverride();
+  let repo: ScentRepository | ReturnType<typeof getScentRepoOverride> = repoOverride;
+
+  if (!repo) {
+    const supabaseUrl = env.SUPABASE_URL;
+    const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY;
+    const isUnconfigured =
+      !supabaseUrl ||
+      !serviceRoleKey ||
+      supabaseUrl.includes("your-project") ||
+      serviceRoleKey.includes("your-supabase");
+
+    if (isUnconfigured) {
+      return { hydratedCount: 0, warning: "Database credentials unconfigured" };
+    }
+
+    repo = new ScentRepository(getServiceClient());
+  }
+
+  try {
+    const activeScouts = await repo.getActiveScouts();
+    const hydrated: RegisterScoutParams[] = [];
+    const latestIntervals = new Map<string, number>();
+
+    for (const scout of activeScouts) {
+      let nextRunAt: string | undefined;
+      try {
+        const latestMetric = await repo.getLatestMetric(scout.id);
+        if (latestMetric) {
+          nextRunAt = latestMetric.nextRunAt;
+          latestIntervals.set(scout.id, latestMetric.computedIntervalMinutes);
+        }
+      } catch (metricErr) {
+        server.log.warn({ err: metricErr, scoutId: scout.id }, "Failed to load latest scent metric during hydration");
+      }
+
+      hydrated.push({
+        id: scout.id,
+        goal: scout.goal || "Targeted web research",
+        frequency: scout.frequency || "daily",
+        isActive: scout.isActive,
+        lastRunAt: scout.lastRunAt,
+        consecutiveFailures: scout.consecutiveFailures,
+        nextRunAt,
+      });
+    }
+
+    scheduler.syncScouts(hydrated);
+    for (const [scoutId, interval] of latestIntervals.entries()) {
+      const state = scheduler.getScoutState(scoutId);
+      if (state) {
+        state.computedIntervalMinutes = interval;
+      }
+    }
+    return { hydratedCount: hydrated.length };
+  } catch (err) {
+    server.log.warn({ err }, "Failed to hydrate scheduler from database; starting with empty schedule");
+    return { hydratedCount: 0, warning: (err as Error).message };
   }
 }

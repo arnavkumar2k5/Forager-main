@@ -55,9 +55,11 @@ function parseEnvLines(filePath: string): Record<string, string> {
 
 function loadMonorepoEnvironment(): void {
   const moduleDir =
-    typeof import.meta.url === "string"
-      ? path.dirname(fileURLToPath(import.meta.url))
-      : process.cwd();
+    typeof __dirname === "string"
+      ? __dirname
+      : typeof import.meta.url === "string"
+        ? path.dirname(fileURLToPath(import.meta.url))
+        : process.cwd();
 
   const rootDir =
     findMonorepoRoot(process.cwd()) ||

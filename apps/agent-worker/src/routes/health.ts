@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { env } from "@repo/config-env";
+import { scentScheduler } from "../scheduler";
 
 export async function healthRoutes(app: FastifyInstance): Promise<void> {
   app.get("/health", async () => {
@@ -11,7 +12,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       uptimeSeconds: Math.floor(process.uptime()),
       provider: env.AI_PROVIDER || "gemini",
       model: env.AI_MODEL || "gemini-3.5-flash-lite",
-      schedulerRunning: true,
+      schedulerRunning: scentScheduler.getStatus().isRunning,
     };
   });
 }

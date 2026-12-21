@@ -107,7 +107,40 @@ END $$;
 CREATE INDEX IF NOT EXISTS "veracity_audits_scout_id_idx"
   ON "veracity_audits" ("scout_id");
 
--- 5. RPC function for vector cosine similarity search (1024-dim Embeddings)
+-- 5. Create scout_notifications table (Autonomous Alerts)
+CREATE TABLE IF NOT EXISTS "scout_notifications" (
+  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+  "scout_id" uuid NOT NULL,
+  "execution_id" uuid,
+  "title" text NOT NULL,
+  "message" text NOT NULL,
+  "urgency" text DEFAULT 'medium' NOT NULL,
+  "read" boolean DEFAULT false NOT NULL,
+  "created_at" timestamp with time zone DEFAULT now()
+);
+
+DO $$ BEGIN
+  ALTER TABLE "scout_notifications"
+    ADD CONSTRAINT "scout_notifications_scout_id_scouts_id_fk"
+    FOREIGN KEY ("scout_id") REFERENCES "public"."scouts"("id")
+    ON DELETE cascade ON UPDATE no action;
+EXCEPTION
+  WHEN duplicate_object THEN null;
+END $$;
+
+DO $$ BEGIN
+  ALTER TABLE "scout_notifications"
+    ADD CONSTRAINT "scout_notifications_execution_id_scout_executions_id_fk"
+    FOREIGN KEY ("execution_id") REFERENCES "public"."scout_executions"("id")
+    ON DELETE set null ON UPDATE no action;
+EXCEPTION
+  WHEN duplicate_object THEN null;
+END $$;
+
+CREATE INDEX IF NOT EXISTS "scout_notifications_scout_id_idx"
+  ON "scout_notifications" ("scout_id");
+
+-- 6. RPC function for vector cosine similarity search (1024-dim Embeddings)
 CREATE OR REPLACE FUNCTION match_propositions (
   query_embedding vector(1024),
   match_threshold float DEFAULT 0.78,

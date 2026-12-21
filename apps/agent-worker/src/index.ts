@@ -3,7 +3,7 @@ import { server } from "./server";
 import { lockManager } from "./locks";
 import { scentScheduler } from "./scheduler";
 import { registerRoutes } from "./routes";
-import { detectPersistenceMode } from "./persistence/scent";
+import { detectPersistenceMode, hydrateSchedulerFromDatabaseSafe } from "./persistence/scent";
 
 export {
   inMemoryPropositionStore,
@@ -48,6 +48,7 @@ export {
   detectPersistenceMode,
   saveScentMetricSafe,
   updateScoutScheduleSafe,
+  hydrateSchedulerFromDatabaseSafe,
 } from "./persistence/scent";
 
 export {
@@ -91,16 +92,22 @@ async function main() {
         "Operating in transient in-memory scheduler mode. Schedules will not survive worker restart until remote scent_metrics table is migrated."
       );
     } else {
-      server.log.info("Durable database persistence verified for scent metrics and scheduler.");
+      const hydration = await hydrateSchedulerFromDatabaseSafe(scentScheduler);
+      server.log.info(
+        { hydratedScoutsCount: hydration.hydratedCount },
+        "Durable database persistence verified for scent metrics and scheduler."
+      );
     }
+
+    scentScheduler.start();
 
     server.log.info(
       "Scheduler concurrency note: In-process single-worker locks active. Multiple worker instances require distributed leases."
     );
 
-    const host = process.env.HOST || "127.0.0.1";
+    const host = process.env.HOST || "0.0.0.0";
     await server.listen({ port, host });
-    server.log.info(`Forager Agent Worker running on http://localhost:${port}`);
+    server.log.info(`Forager Agent Worker running on http://${host}:${port}`);
   } catch (err) {
     server.log.error(err);
     process.exit(1);
