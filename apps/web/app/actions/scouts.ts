@@ -44,6 +44,7 @@ export async function createAndRunScout(input: CreateScoutInput) {
 
   // Trigger initial trajectory in the background via agent-worker
   let executionId: string | undefined;
+  let workerWarning: string | undefined;
   try {
     const runRes = await runScoutTask({
       scoutId: newScout.id,
@@ -55,11 +56,12 @@ export async function createAndRunScout(input: CreateScoutInput) {
     });
     executionId = runRes.executionId;
   } catch (workerErr) {
+    workerWarning = (workerErr as Error).message || "Could not dispatch initial run to agent worker.";
     console.error("Agent worker execution notice:", workerErr);
   }
 
   revalidatePath("/scouts");
-  return { scoutId: newScout.id, executionId };
+  return { scoutId: newScout.id, executionId, workerWarning };
 }
 
 export async function triggerScoutRun(params: {

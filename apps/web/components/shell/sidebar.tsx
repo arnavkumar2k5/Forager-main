@@ -6,7 +6,7 @@ import { usePathname } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { Compass, Settings, Plus, Sparkles, Activity } from "lucide-react";
 import { UserMenu } from "@/components/shell/user-menu";
-import { checkWorkerHealth } from "@/lib/agent-worker";
+import { fetchWorkerHealth } from "@/lib/worker-health";
 
 interface NavItem {
   label: string;
@@ -36,26 +36,32 @@ export function Sidebar() {
 
   useEffect(() => {
     let mounted = true;
-    checkWorkerHealth()
-      .then(() => {
-        if (mounted) setWorkerOnline(true);
-      })
-      .catch(() => {
-        if (mounted) setWorkerOnline(false);
-      });
+    const controller = new AbortController();
+    let inFlight = false;
 
+    async function refreshHealth() {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        await fetchWorkerHealth(controller.signal);
+        if (mounted) setWorkerOnline(true);
+      } catch {
+        if (mounted && !controller.signal.aborted) {
+          setWorkerOnline(false);
+        }
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    void refreshHealth();
     const interval = setInterval(() => {
-      checkWorkerHealth()
-        .then(() => {
-          if (mounted) setWorkerOnline(true);
-        })
-        .catch(() => {
-          if (mounted) setWorkerOnline(false);
-        });
+      void refreshHealth();
     }, 15000);
 
     return () => {
       mounted = false;
+      controller.abort();
       clearInterval(interval);
     };
   }, []);

@@ -15,7 +15,8 @@ import {
   AlertCircle,
   RefreshCw,
 } from "lucide-react";
-import { checkWorkerHealth, type WorkerHealthInfo } from "@/lib/agent-worker";
+import type { WorkerHealthInfo } from "@/lib/agent-worker";
+import { fetchWorkerHealth } from "@/lib/worker-health";
 import { getApiSettings, saveApiSettings } from "@/app/actions/settings";
 
 export function ApiKeySettings() {
@@ -34,7 +35,7 @@ export function ApiKeySettings() {
       try {
         const [settings, health] = await Promise.allSettled([
           getApiSettings(),
-          checkWorkerHealth(),
+          fetchWorkerHealth(),
         ]);
 
         if (!mounted) return;
@@ -66,7 +67,7 @@ export function ApiKeySettings() {
   async function handleTestConnection() {
     setIsTesting(true);
     try {
-      const health = await checkWorkerHealth();
+      const health = await fetchWorkerHealth();
       setWorkerStatus("online");
       setWorkerInfo(health);
       toast.success(
@@ -167,7 +168,7 @@ export function ApiKeySettings() {
                 </span>
               </div>
               <div className="text-[11px] text-muted-foreground mt-0.5">
-                Local background engine at http://localhost:4000
+                Autonomous background research and scheduling daemon
               </div>
             </div>
 
@@ -202,7 +203,7 @@ export function ApiKeySettings() {
                   <span>
                     {workerStatus === "online"
                       ? "Engine Online & Responsive"
-                      : "Engine Unreachable (Port 4000)"}
+                      : "Engine Unreachable"}
                   </span>
                 </div>
 

@@ -101,7 +101,11 @@ export function ScoutForm() {
         },
       });
 
-      toast.success("Scout created and first check started");
+      if (result.workerWarning) {
+        toast.warning(`Scout created, but initial check did not start: ${result.workerWarning}`);
+      } else {
+        toast.success("Scout created and first check started");
+      }
       router.push(`/scouts/${result.scoutId}`);
     } catch (err) {
       const message = (err as Error).message || "Failed to create scout";
