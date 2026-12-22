@@ -97,6 +97,13 @@ async function scrapeSingleUrl(targetUrl: string, goal: string): Promise<Scraped
       screenshot,
     };
   } catch (err) {
+    if (
+      err instanceof FirecrawlApiError &&
+      !err.retryable &&
+      (err.code === "ENDPOINT_DEPRECATED" || err.code === "UNAUTHORIZED")
+    ) {
+      throw err;
+    }
     return {
       url: targetUrl,
       title: targetUrl,
@@ -176,6 +183,12 @@ export async function executeStepObservation(
     for (const res of settled) {
       if (res.status === "fulfilled") {
         scrapedPages.push(res.value);
+      } else if (
+        res.reason instanceof FirecrawlApiError &&
+        !res.reason.retryable &&
+        (res.reason.code === "ENDPOINT_DEPRECATED" || res.reason.code === "UNAUTHORIZED")
+      ) {
+        throw res.reason;
       }
     }
 

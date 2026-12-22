@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import {
   FirecrawlApiError,
   normalizeFirecrawlSearchResults,
+  scrapeUrl,
   searchWeb,
+  setScrapeFetcher,
   setSearchFetcher,
+  type FirecrawlFetcher,
   type SearchFetcher,
 } from "../crawler";
 
@@ -350,5 +353,296 @@ describe("Firecrawl v2 searchWeb", () => {
         favicon: null,
       },
     ]);
+  });
+});
+
+describe("Firecrawl v2 scrapeUrl", () => {
+  afterEach(() => {
+    setScrapeFetcher(null);
+  });
+
+  it("sends POST to https://api.firecrawl.dev/v2/scrape with normalized URL, v2 formats, and top-level metadata/markdown", async () => {
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+
+    const fetcher: FirecrawlFetcher = async (url, init) => {
+      capturedUrl = url;
+      capturedInit = init;
+      return jsonResponse({
+        success: true,
+        data: {
+          markdown: "# Cafe Delhi\n\nFresh espresso and pour-overs.",
+          screenshot: "https://storage.googleapis.com/shot.png",
+          metadata: {
+            title: "Cafe Delhi",
+            sourceURL: "https://cafedelhi.example.com/menu",
+            statusCode: 200,
+          },
+        },
+      });
+    };
+
+    const result = await scrapeUrl(
+      "https://cafedelhi.example.com/menu?utm_source=google#top",
+      {
+        apiKey: "fc-test-key",
+        onlyMainContent: true,
+        waitFor: 1500,
+        fetcher,
+      }
+    );
+
+    assert.equal(capturedUrl, "https://api.firecrawl.dev/v2/scrape");
+    assert.equal(capturedInit?.method, "POST");
+    assert.deepEqual(capturedInit?.headers, {
+      Authorization: "Bearer fc-test-key",
+      "Content-Type": "application/json",
+    });
+    assert.deepEqual(JSON.parse(String(capturedInit?.body)), {
+      url: "https://cafedelhi.example.com/menu",
+      formats: ["markdown", { type: "screenshot", fullPage: true }],
+      onlyMainContent: true,
+      parsers: ["pdf"],
+      waitFor: 1500,
+    });
+    assert.equal(result.success, true);
+    assert.equal(result.markdown, "# Cafe Delhi\n\nFresh espresso and pour-overs.");
+    assert.equal(result.screenshot, "https://storage.googleapis.com/shot.png");
+    assert.equal(result.metadata?.title, "Cafe Delhi");
+    assert.equal(result.metadata?.sourceURL, "https://cafedelhi.example.com/menu");
+  });
+
+  it("rejects invalid non-HTTP URLs without invoking fetch", async () => {
+    let called = false;
+    const fetcher: FirecrawlFetcher = async () => {
+      called = true;
+      return jsonResponse({ success: true, data: {} });
+    };
+
+    await assert.rejects(
+      () => scrapeUrl("not-a-valid-url", { apiKey: "fc-test-key", fetcher }),
+      (err: unknown) => {
+        assert.ok(err instanceof FirecrawlApiError);
+        assert.equal(err.statusCode, 400);
+        assert.equal(err.code, "BAD_REQUEST");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    assert.equal(called, false);
+  });
+
+  it("fails immediately without retrying on HTTP 401 and 403 authentication errors", async () => {
+    for (const status of [401, 403]) {
+      let callCount = 0;
+      const fetcher: FirecrawlFetcher = async () => {
+        callCount++;
+        return jsonResponse({ success: false, error: "Invalid API key or forbidden plan" }, status);
+      };
+
+      await assert.rejects(
+        () =>
+          scrapeUrl("https://example.com/cafe", {
+            apiKey: "fc-bad-key",
+            maxRetries: 3,
+            retryDelayMs: 1,
+            fetcher,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof FirecrawlApiError);
+          assert.equal(err.statusCode, status);
+          assert.equal(err.code, "UNAUTHORIZED");
+          assert.equal(err.retryable, false);
+          return true;
+        }
+      );
+      assert.equal(callCount, 1);
+    }
+  });
+
+  it("classifies target-blocked 403 separately from auth failures and does not retry", async () => {
+    let callCount = 0;
+    const fetcher: FirecrawlFetcher = async () => {
+      callCount++;
+      return jsonResponse(
+        { success: false, error: "Target blocked by Cloudflare anti-bot protection" },
+        403
+      );
+    };
+
+    await assert.rejects(
+      () =>
+        scrapeUrl("https://protected.example.com", {
+          apiKey: "fc-test-key",
+          maxRetries: 2,
+          retryDelayMs: 1,
+          fetcher,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof FirecrawlApiError);
+        assert.equal(err.statusCode, 403);
+        assert.equal(err.code, "ACCESS_DENIED");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    assert.equal(callCount, 1);
+  });
+
+  it("handles HTTP 404 missing pages from both API response and metadata.statusCode without retrying", async () => {
+    let callCountApi = 0;
+    await assert.rejects(
+      () =>
+        scrapeUrl("https://example.com/missing", {
+          apiKey: "fc-test-key",
+          maxRetries: 2,
+          retryDelayMs: 1,
+          fetcher: async () => {
+            callCountApi++;
+            return jsonResponse({ success: false, error: "Page not found" }, 404);
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof FirecrawlApiError);
+        assert.equal(err.statusCode, 404);
+        assert.equal(err.code, "NOT_FOUND");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    assert.equal(callCountApi, 1);
+
+    let callCountTarget = 0;
+    await assert.rejects(
+      () =>
+        scrapeUrl("https://example.com/missing-page", {
+          apiKey: "fc-test-key",
+          maxRetries: 2,
+          retryDelayMs: 1,
+          fetcher: async () => {
+            callCountTarget++;
+            return jsonResponse({
+              success: true,
+              data: {
+                markdown: "",
+                metadata: { statusCode: 404, error: "Not Found" },
+              },
+            });
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof FirecrawlApiError);
+        assert.equal(err.statusCode, 404);
+        assert.equal(err.code, "NOT_FOUND");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    assert.equal(callCountTarget, 1);
+  });
+
+  it("never retries HTTP 410 deprecated endpoint or unavailable target errors", async () => {
+    let callCountEndpoint = 0;
+    await assert.rejects(
+      () =>
+        scrapeUrl("https://example.com/page", {
+          apiKey: "fc-test-key",
+          maxRetries: 3,
+          retryDelayMs: 1,
+          fetcher: async () => {
+            callCountEndpoint++;
+            return jsonResponse(
+              { success: false, error: "/v1/scrape is deprecated. Use /v2/scrape." },
+              410
+            );
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof FirecrawlApiError);
+        assert.equal(err.statusCode, 410);
+        assert.equal(err.code, "ENDPOINT_DEPRECATED");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    assert.equal(callCountEndpoint, 1);
+
+    let callCountTarget = 0;
+    await assert.rejects(
+      () =>
+        scrapeUrl("https://example.com/removed-article", {
+          apiKey: "fc-test-key",
+          maxRetries: 3,
+          retryDelayMs: 1,
+          fetcher: async () => {
+            callCountTarget++;
+            return jsonResponse({
+              success: true,
+              data: {
+                markdown: "",
+                metadata: { statusCode: 410, error: "Gone" },
+              },
+            });
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof FirecrawlApiError);
+        assert.equal(err.statusCode, 410);
+        assert.equal(err.code, "RESOURCE_GONE");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    assert.equal(callCountTarget, 1);
+  });
+
+  it("retries HTTP 429 rate limits and 5xx server errors, recovering or throwing after exhaustion", async () => {
+    let callCount = 0;
+    const recovered = await scrapeUrl("https://example.com/retry-ok", {
+      apiKey: "fc-test-key",
+      maxRetries: 2,
+      retryDelayMs: 1,
+      fetcher: async () => {
+        callCount++;
+        if (callCount === 1) {
+          return jsonResponse(
+            { success: false, error: "Rate limit exceeded" },
+            429,
+            { "retry-after": "0" }
+          );
+        }
+        return jsonResponse({
+          success: true,
+          data: {
+            markdown: "Recovered scrape content",
+            metadata: { title: "Recovered", statusCode: 200 },
+          },
+        });
+      },
+    });
+    assert.equal(callCount, 2);
+    assert.equal(recovered.markdown, "Recovered scrape content");
+
+    let calls502 = 0;
+    await assert.rejects(
+      () =>
+        scrapeUrl("https://example.com/server-down", {
+          apiKey: "fc-test-key",
+          maxRetries: 2,
+          retryDelayMs: 1,
+          fetcher: async () => {
+            calls502++;
+            return jsonResponse({ success: false, error: "Bad Gateway" }, 502);
+          },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof FirecrawlApiError);
+        assert.equal(err.statusCode, 502);
+        assert.equal(err.code, "SERVER_ERROR");
+        assert.equal(err.retryable, true);
+        return true;
+      }
+    );
+    assert.equal(calls502, 3);
   });
 });

@@ -1,5 +1,6 @@
 import FirecrawlApp from "@mendable/firecrawl-js";
 import { env } from "@repo/config-env";
+import { canonicalizeUrl } from "./normalization/url";
 
 const GLOBAL_CRAWLER_KEY = Symbol.for("__forager_crawler_instance__");
 let crawlerInstance: FirecrawlApp | null = null;
@@ -40,11 +41,31 @@ export interface ScrapeOptions {
     | "extract"
     | "json"
     | "changeTracking"
+    | { type: string; [key: string]: unknown }
   )[];
   timeoutMs?: number;
   parsePDF?: boolean;
   onlyMainContent?: boolean;
   waitFor?: number;
+  maxRetries?: number;
+  retryDelayMs?: number;
+  apiKey?: string;
+  fetcher?: FirecrawlFetcher;
+}
+
+export interface ScrapeResult {
+  success: boolean;
+  url?: string;
+  markdown?: string;
+  html?: string;
+  rawHtml?: string;
+  links?: string[];
+  screenshot?: string;
+  metadata?: Record<string, unknown>;
+  warning?: string;
+  error?: string;
+  data?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 export interface SearchResultItem {
@@ -75,7 +96,8 @@ export interface SearchScrapeOptions {
   waitFor?: number;
 }
 
-export type SearchFetcher = (input: string, init: RequestInit) => Promise<Response>;
+export type FirecrawlFetcher = (input: string, init: RequestInit) => Promise<Response>;
+export type SearchFetcher = FirecrawlFetcher;
 
 export interface SearchOptions {
   limit?: number;
@@ -85,14 +107,16 @@ export interface SearchOptions {
   maxRetries?: number;
   retryDelayMs?: number;
   apiKey?: string;
-  fetcher?: SearchFetcher;
+  fetcher?: FirecrawlFetcher;
 }
 
 export type FirecrawlErrorCode =
   | "BAD_REQUEST"
   | "UNAUTHORIZED"
+  | "ACCESS_DENIED"
   | "NOT_FOUND"
   | "ENDPOINT_DEPRECATED"
+  | "RESOURCE_GONE"
   | "RATE_LIMITED"
   | "SERVER_ERROR"
   | "API_ERROR"
@@ -123,24 +147,36 @@ export class FirecrawlApiError extends Error {
 }
 
 const FIRECRAWL_V2_SEARCH_URL = "https://api.firecrawl.dev/v2/search";
-const DEFAULT_SEARCH_TIMEOUT_MS = 30000;
-const DEFAULT_SEARCH_RETRY_DELAY_MS = 1000;
+const FIRECRAWL_V2_SCRAPE_URL = "https://api.firecrawl.dev/v2/scrape";
+const DEFAULT_FIRECRAWL_TIMEOUT_MS = 30000;
+const DEFAULT_FIRECRAWL_RETRY_DELAY_MS = 1000;
 const GLOBAL_SEARCH_FETCHER_KEY = Symbol.for("__forager_search_fetcher__");
-let customSearchFetcher: SearchFetcher | null = null;
+const GLOBAL_SCRAPE_FETCHER_KEY = Symbol.for("__forager_scrape_fetcher__");
+let customSearchFetcher: FirecrawlFetcher | null = null;
+let customScrapeFetcher: FirecrawlFetcher | null = null;
 
-export function setSearchFetcher(fetcher: SearchFetcher | null): void {
+export function setSearchFetcher(fetcher: FirecrawlFetcher | null): void {
   customSearchFetcher = fetcher;
   (globalThis as Record<symbol, unknown>)[GLOBAL_SEARCH_FETCHER_KEY] = fetcher;
 }
 
-function resolveSearchFetcher(explicit?: SearchFetcher): SearchFetcher {
+export function setScrapeFetcher(fetcher: FirecrawlFetcher | null): void {
+  customScrapeFetcher = fetcher;
+  (globalThis as Record<symbol, unknown>)[GLOBAL_SCRAPE_FETCHER_KEY] = fetcher;
+}
+
+function resolveFetcher(
+  explicit: FirecrawlFetcher | undefined,
+  globalKey: symbol,
+  localOverride: FirecrawlFetcher | null
+): FirecrawlFetcher {
   if (explicit) return explicit;
-  const globalFetcher = (globalThis as Record<symbol, unknown>)[GLOBAL_SEARCH_FETCHER_KEY] as
-    | SearchFetcher
+  const globalFetcher = (globalThis as Record<symbol, unknown>)[globalKey] as
+    | FirecrawlFetcher
     | null
     | undefined;
   if (globalFetcher) return globalFetcher;
-  if (customSearchFetcher) return customSearchFetcher;
+  if (localOverride) return localOverride;
   return fetch;
 }
 
@@ -158,41 +194,71 @@ function parseRetryAfterMs(headerValue: string | null): number | undefined {
 }
 
 function classifyFirecrawlHttpError(
+  operation: "search" | "scrape",
   status: number,
   detail: string,
   retryAfterMs?: number
 ): FirecrawlApiError {
   const suffix = detail ? `: ${detail}` : "";
+  const opLabel = operation === "scrape" ? "Firecrawl scrape" : "Firecrawl search";
+
   if (status === 400) {
-    return new FirecrawlApiError(`Firecrawl search bad request (400)${suffix}`, {
+    return new FirecrawlApiError(`${opLabel} bad request (400)${suffix}`, {
       statusCode: 400,
       code: "BAD_REQUEST",
       retryable: false,
     });
   }
-  if (status === 401 || status === 403) {
-    return new FirecrawlApiError(`Firecrawl authentication failed (${status})${suffix}`, {
-      statusCode: status,
+  if (status === 401) {
+    return new FirecrawlApiError(`Firecrawl authentication failed (401)${suffix}`, {
+      statusCode: 401,
+      code: "UNAUTHORIZED",
+      retryable: false,
+    });
+  }
+  if (status === 403) {
+    if (
+      operation === "scrape" &&
+      /target|cloudflare|captcha|anti-?bot|blocked|proxy|access denied by/i.test(detail)
+    ) {
+      return new FirecrawlApiError(`${opLabel} blocked by target (403)${suffix}`, {
+        statusCode: 403,
+        code: "ACCESS_DENIED",
+        retryable: false,
+      });
+    }
+    return new FirecrawlApiError(`Firecrawl authentication failed (403)${suffix}`, {
+      statusCode: 403,
       code: "UNAUTHORIZED",
       retryable: false,
     });
   }
   if (status === 404) {
-    return new FirecrawlApiError(`Firecrawl search endpoint not found (404)${suffix}`, {
+    return new FirecrawlApiError(`${opLabel} not found (404)${suffix}`, {
       statusCode: 404,
       code: "NOT_FOUND",
       retryable: false,
     });
   }
   if (status === 410) {
-    return new FirecrawlApiError(`Firecrawl search endpoint deprecated (410)${suffix}`, {
-      statusCode: 410,
-      code: "ENDPOINT_DEPRECATED",
-      retryable: false,
-    });
+    const isTargetResourceGone =
+      operation === "scrape" &&
+      Boolean(detail) &&
+      !/\/v\d+\/|deprecated|endpoint|use \/v2/i.test(detail) &&
+      /target|page|resource|website/i.test(detail);
+    return new FirecrawlApiError(
+      isTargetResourceGone
+        ? `${opLabel} target gone (410)${suffix}`
+        : `${opLabel} endpoint deprecated or unavailable (410)${suffix}`,
+      {
+        statusCode: 410,
+        code: isTargetResourceGone ? "RESOURCE_GONE" : "ENDPOINT_DEPRECATED",
+        retryable: false,
+      }
+    );
   }
   if (status === 429) {
-    return new FirecrawlApiError(`Firecrawl search rate limited (429)${suffix}`, {
+    return new FirecrawlApiError(`${opLabel} rate limited (429)${suffix}`, {
       statusCode: 429,
       code: "RATE_LIMITED",
       retryable: true,
@@ -206,7 +272,7 @@ function classifyFirecrawlHttpError(
       retryable: true,
     });
   }
-  return new FirecrawlApiError(`Firecrawl search error (${status})${suffix}`, {
+  return new FirecrawlApiError(`${opLabel} error (${status})${suffix}`, {
     statusCode: status,
     code: "API_ERROR",
     retryable: false,
@@ -300,86 +366,44 @@ async function sleepMs(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function scrapeUrl(url: string, options: ScrapeOptions = {}) {
-  const crawler = getCrawlerClient();
-  const formats = options.formats || ["markdown", "screenshot@fullPage"];
-
-  try {
-    const params: Record<string, unknown> = {
-      formats,
-      parsePDF: options.parsePDF ?? true,
-      onlyMainContent: options.onlyMainContent ?? true,
-    };
-    if (options.timeoutMs) {
-      params.timeout = options.timeoutMs;
-    }
-    if (options.waitFor) {
-      params.waitFor = options.waitFor;
-    }
-    const response = await crawler.scrapeUrl(url, params as any);
-    if (response && "error" in response && response.error && !("markdown" in response)) {
-      throw new Error(`Firecrawl scrape error: ${response.error}`);
-    }
-    return response;
-  } catch (error) {
-    throw new Error(`Scraping failed for ${url}: ${(error as Error).message}`);
-  }
-}
-
-export async function searchWeb(
-  query: string,
-  options: SearchOptions = {}
-): Promise<SearchResultItem[]> {
-  const normalizedQuery = query.trim();
-  if (!normalizedQuery) {
-    throw new FirecrawlApiError("Search query must not be empty.", {
-      statusCode: 400,
-      code: "BAD_REQUEST",
-      retryable: false,
-    });
-  }
-
-  const apiKey = options.apiKey || env.FIRECRAWL_API_KEY;
+async function postFirecrawlV2Json(params: {
+  operation: "search" | "scrape";
+  endpoint: string;
+  body: Record<string, unknown>;
+  apiKey?: string;
+  timeoutMs?: number;
+  maxRetries?: number;
+  retryDelayMs?: number;
+  fetcher: FirecrawlFetcher;
+}): Promise<Record<string, unknown>> {
+  const apiKey = params.apiKey || env.FIRECRAWL_API_KEY;
   if (!apiKey) {
-    throw new FirecrawlApiError("FIRECRAWL_API_KEY is not set. Cannot perform Firecrawl search.", {
-      statusCode: 401,
-      code: "UNAUTHORIZED",
-      retryable: false,
-    });
+    throw new FirecrawlApiError(
+      `FIRECRAWL_API_KEY is not set. Cannot perform Firecrawl ${params.operation}.`,
+      {
+        statusCode: 401,
+        code: "UNAUTHORIZED",
+        retryable: false,
+      }
+    );
   }
 
-  const limit = options.limit ?? 5;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS;
-  const maxRetries = Math.max(0, options.maxRetries ?? 2);
-  const baseDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_SEARCH_RETRY_DELAY_MS);
-  const fetcher = resolveSearchFetcher(options.fetcher);
-
-  const requestBody: Record<string, unknown> = {
-    query: normalizedQuery,
-    limit,
-  };
-  if (options.sources && options.sources.length > 0) {
-    requestBody.sources = options.sources;
-  }
-  if (options.timeoutMs !== undefined) {
-    requestBody.timeout = options.timeoutMs;
-  }
-  if (options.scrapeOptions) {
-    requestBody.scrapeOptions = options.scrapeOptions;
-  }
+  const timeoutMs = params.timeoutMs ?? DEFAULT_FIRECRAWL_TIMEOUT_MS;
+  const maxRetries = Math.max(0, params.maxRetries ?? 2);
+  const baseDelayMs = Math.max(0, params.retryDelayMs ?? DEFAULT_FIRECRAWL_RETRY_DELAY_MS);
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const response = await fetcher(FIRECRAWL_V2_SEARCH_URL, {
+      const response = await params.fetcher(params.endpoint, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify(requestBody),
+        body: JSON.stringify(params.body),
         signal: controller.signal,
       });
 
@@ -396,7 +420,7 @@ export async function searchWeb(
       if (!response.ok) {
         const detail = firstNonEmptyString(parsed?.error, parsed?.message, rawText, response.statusText);
         const retryAfterMs = parseRetryAfterMs(response.headers?.get("retry-after") ?? null);
-        const apiError = classifyFirecrawlHttpError(response.status, detail, retryAfterMs);
+        const apiError = classifyFirecrawlHttpError(params.operation, response.status, detail, retryAfterMs);
 
         if (!apiError.retryable || attempt >= maxRetries) {
           throw apiError;
@@ -408,15 +432,19 @@ export async function searchWeb(
       }
 
       if (!parsed || parsed.success === false) {
-        const errDetail = firstNonEmptyString(parsed?.error, parsed?.message, "Search failed");
-        throw new FirecrawlApiError(`Firecrawl search error: ${errDetail}`, {
+        const errDetail = firstNonEmptyString(
+          parsed?.error,
+          parsed?.message,
+          `${params.operation} failed`
+        );
+        throw new FirecrawlApiError(`Firecrawl ${params.operation} error: ${errDetail}`, {
           statusCode: response.status,
           code: "API_ERROR",
           retryable: false,
         });
       }
 
-      return normalizeFirecrawlSearchResults(parsed.data);
+      return parsed;
     } catch (error) {
       if (error instanceof FirecrawlApiError) {
         throw error;
@@ -427,7 +455,7 @@ export async function searchWeb(
           : error instanceof Error
             ? error.message
             : "Unknown network error";
-      const networkErr = new FirecrawlApiError(`Firecrawl search network error: ${message}`, {
+      const networkErr = new FirecrawlApiError(`Firecrawl ${params.operation} network error: ${message}`, {
         statusCode: 0,
         code: "NETWORK_ERROR",
         retryable: true,
@@ -441,5 +469,178 @@ export async function searchWeb(
     }
   }
 
-  return [];
+  throw new FirecrawlApiError(`Firecrawl ${params.operation} exhausted retry budget`, {
+    statusCode: 0,
+    code: "NETWORK_ERROR",
+    retryable: false,
+  });
+}
+
+function normalizeV2ScrapeFormats(
+  formats?: ScrapeOptions["formats"]
+): Array<string | Record<string, unknown>> {
+  const input = formats && formats.length > 0 ? formats : ["markdown", "screenshot@fullPage"];
+  return input.map((fmt) => {
+    if (typeof fmt !== "string") {
+      return fmt;
+    }
+    if (fmt === "screenshot@fullPage") {
+      return { type: "screenshot", fullPage: true };
+    }
+    if (fmt === "content") {
+      return "markdown";
+    }
+    if (fmt === "extract") {
+      return "json";
+    }
+    return fmt;
+  });
+}
+
+export async function scrapeUrl(
+  url: string,
+  options: ScrapeOptions = {}
+): Promise<ScrapeResult> {
+  const normalizedUrl = canonicalizeUrl(url);
+  if (!normalizedUrl) {
+    throw new FirecrawlApiError(`Invalid target URL for scrape: "${url}"`, {
+      statusCode: 400,
+      code: "BAD_REQUEST",
+      retryable: false,
+    });
+  }
+
+  const requestBody: Record<string, unknown> = {
+    url: normalizedUrl,
+    formats: normalizeV2ScrapeFormats(options.formats),
+    onlyMainContent: options.onlyMainContent ?? true,
+    parsers: options.parsePDF === false ? [] : ["pdf"],
+  };
+  if (options.timeoutMs !== undefined) {
+    requestBody.timeout = options.timeoutMs;
+  }
+  if (options.waitFor !== undefined) {
+    requestBody.waitFor = options.waitFor;
+  }
+
+  const fetcher = resolveFetcher(
+    options.fetcher,
+    GLOBAL_SCRAPE_FETCHER_KEY,
+    customScrapeFetcher
+  );
+
+  const parsed = await postFirecrawlV2Json({
+    operation: "scrape",
+    endpoint: FIRECRAWL_V2_SCRAPE_URL,
+    body: requestBody,
+    apiKey: options.apiKey,
+    timeoutMs: options.timeoutMs,
+    maxRetries: options.maxRetries,
+    retryDelayMs: options.retryDelayMs,
+    fetcher,
+  });
+
+  const doc =
+    parsed.data && typeof parsed.data === "object"
+      ? (parsed.data as Record<string, unknown>)
+      : {};
+  const metadata =
+    doc.metadata && typeof doc.metadata === "object"
+      ? (doc.metadata as Record<string, unknown>)
+      : {};
+
+  const targetStatus = typeof metadata.statusCode === "number" ? metadata.statusCode : undefined;
+  const metaError = typeof metadata.error === "string" ? metadata.error : undefined;
+  const markdown = typeof doc.markdown === "string" ? doc.markdown : undefined;
+  const html = typeof doc.html === "string" ? doc.html : undefined;
+  const rawHtml = typeof doc.rawHtml === "string" ? doc.rawHtml : undefined;
+
+  if (targetStatus === 404 || targetStatus === 410) {
+    throw new FirecrawlApiError(
+      `Target page unavailable (HTTP ${targetStatus}) for ${normalizedUrl}${metaError ? `: ${metaError}` : ""}`,
+      {
+        statusCode: targetStatus,
+        code: targetStatus === 410 ? "RESOURCE_GONE" : "NOT_FOUND",
+        retryable: false,
+      }
+    );
+  }
+
+  if ((targetStatus === 401 || targetStatus === 403) && !markdown?.trim() && !html?.trim()) {
+    throw new FirecrawlApiError(
+      `Target page denied access (HTTP ${targetStatus}) for ${normalizedUrl}${metaError ? `: ${metaError}` : ""}`,
+      {
+        statusCode: targetStatus,
+        code: "ACCESS_DENIED",
+        retryable: false,
+      }
+    );
+  }
+
+  const normalizedMetadata: Record<string, unknown> = {
+    ...metadata,
+    sourceURL: firstNonEmptyString(metadata.sourceURL, doc.url, normalizedUrl),
+  };
+
+  return {
+    success: true,
+    warning: typeof parsed.warning === "string" ? parsed.warning : undefined,
+    error: metaError,
+    ...doc,
+    url: firstNonEmptyString(doc.url, normalizedMetadata.sourceURL, normalizedUrl),
+    markdown,
+    html,
+    rawHtml,
+    links: Array.isArray(doc.links) ? (doc.links as string[]) : undefined,
+    screenshot: typeof doc.screenshot === "string" ? doc.screenshot : undefined,
+    metadata: normalizedMetadata,
+    data: doc,
+  };
+}
+
+export async function searchWeb(
+  query: string,
+  options: SearchOptions = {}
+): Promise<SearchResultItem[]> {
+  const normalizedQuery = query.trim();
+  if (!normalizedQuery) {
+    throw new FirecrawlApiError("Search query must not be empty.", {
+      statusCode: 400,
+      code: "BAD_REQUEST",
+      retryable: false,
+    });
+  }
+
+  const requestBody: Record<string, unknown> = {
+    query: normalizedQuery,
+    limit: options.limit ?? 5,
+  };
+  if (options.sources && options.sources.length > 0) {
+    requestBody.sources = options.sources;
+  }
+  if (options.timeoutMs !== undefined) {
+    requestBody.timeout = options.timeoutMs;
+  }
+  if (options.scrapeOptions) {
+    requestBody.scrapeOptions = options.scrapeOptions;
+  }
+
+  const fetcher = resolveFetcher(
+    options.fetcher,
+    GLOBAL_SEARCH_FETCHER_KEY,
+    customSearchFetcher
+  );
+
+  const parsed = await postFirecrawlV2Json({
+    operation: "search",
+    endpoint: FIRECRAWL_V2_SEARCH_URL,
+    body: requestBody,
+    apiKey: options.apiKey,
+    timeoutMs: options.timeoutMs,
+    maxRetries: options.maxRetries,
+    retryDelayMs: options.retryDelayMs,
+    fetcher,
+  });
+
+  return normalizeFirecrawlSearchResults(parsed.data);
 }
