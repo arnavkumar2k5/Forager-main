@@ -8,6 +8,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "esbuild src/index.ts --bundle --platform=node --format=cjs --target=node24 --define:import.meta.url=undefined --outfile=dist/index.cjs",
     "start": "node dist/index.cjs",
+    "test": "tsx --test src/__tests__/*.test.ts ../../packages/agent-core/src/__tests__/*.test.ts",
     "type-check": "tsc --noEmit"
   },
   "dependencies": {

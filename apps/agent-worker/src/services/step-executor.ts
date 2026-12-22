@@ -5,6 +5,7 @@ import {
   extractRelevantPassages,
   isEcommerceOrProductTarget,
   extractJsonLdPrices,
+  FirecrawlApiError,
 } from "../agent-core";
 
 export interface TrajectorySearchResultItem {
@@ -136,6 +137,13 @@ export async function executeStepObservation(
         searchResults: [],
       };
     } catch (err) {
+      if (
+        err instanceof FirecrawlApiError &&
+        !err.retryable &&
+        (err.statusCode === 410 || err.statusCode === 401 || err.statusCode === 403)
+      ) {
+        throw err;
+      }
       return {
         observation: `Search failed: ${(err as Error).message}`,
         searchResults: [],
